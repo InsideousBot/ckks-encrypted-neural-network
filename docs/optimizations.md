@@ -121,3 +121,17 @@ Three changes to the same kernel, measured together:
 - Baby-step rotations are hoisted (`EvalFastRotationPrecompute` once per
   input ciphertext, `EvalFastRotation` per step), so the key-switching digit
   decomposition is shared by the 15 rotations of a chunk.
+
+## Step 6: share weight encodings across inference batches
+
+After step 5 encoding the weight diagonals is 55% of a single-threaded
+forward pass (1034 `MakeCKKSPackedPlaintext` calls: 1024 for the hidden
+layer, 10 for the output layer). In training the weights change every batch,
+so that count is fixed. In inference they do not, and `matVec` already
+applies each encoded diagonal to every batch it is given, so the test pass
+now hands `kPassBatches = 4` batches (128 images) to one forward call: the
+encodings are amortised 4×, and the four Chebyshev evaluations run in
+parallel (OpenMP over batches), which removes the serial ReLU of steps 4
+and 5 from the critical path. Memory grows with the pass size (baby-step
+ciphertexts for every batch), so 4 is a compromise for this machine.
+`--epochs 0` runs the test pass only, for an inference measurement.

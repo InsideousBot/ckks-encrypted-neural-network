@@ -49,13 +49,33 @@ struct Forward {
     DoubleMatrix hidden, relu, logits;  // decrypted, samples x neurons / neurons / outputs
 };
 
-// Encrypted forward pass: inputs stay encrypted through both layers and the activation; only the results are decrypted.
+// Self-check: the same forward pass in plaintext, to measure the CKKS + Chebyshev error on the logits.
+DoubleMatrix plaintextLogits(const DoubleMatrix& images,
+                             const DoubleMatrix& weights1, const DoubleMatrix& bias1,
+                             const DoubleMatrix& weights2, const DoubleMatrix& bias2,
+                             const vector<double>& chebyshev_relu_coefficients, double chebyshev_a, double chebyshev_b) {
+    DoubleMatrix hidden = addBias(dotProductMatrix(images, weights1), bias1);
+    DoubleMatrix relu = apply_chebyshev_relu(hidden, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
+    return addBias(dotProductMatrix(relu, weights2), bias2);
+}
+
+// Encrypted forward pass for any number of images, kSamples per batch of ciphertexts. All batches of
+// a call share one encoding of the weights (matVec encodes each diagonal once), so inference should
+// pass several batches at a time. Inputs stay encrypted through both layers and the activation; only
+// the results are decrypted.
 Forward forward(const CryptoContext<DCRTPoly>& cc, const KeyPair<DCRTPoly>& keys, const DoubleMatrix& images,
                 const DoubleMatrix& weights1, const DoubleMatrix& bias1, const DoubleMatrix& weights2, const DoubleMatrix& bias2,
                 const vector<double>& chebyshev_relu_coefficients, double chebyshev_a, double chebyshev_b) {
-    vector<Ciphertext<DCRTPoly>> encInputs;
-    for (const vector<double>& chunk : packBlocks(images)) {
-        encInputs.push_back(cc->Encrypt(keys.publicKey, cc->MakeCKKSPackedPlaintext(chunk)));
+    size_t samples = images.size(), neurons = weights1[0].size(), outputs = weights2[0].size();
+    size_t batches = (samples + kSamples - 1) / kSamples;
+
+    vector<vector<Ciphertext<DCRTPoly>>> encInputs(batches);
+#pragma omp parallel for
+    for (size_t n = 0; n < batches; ++n) {
+        DoubleMatrix rows(images.begin() + n * kSamples, images.begin() + min((n + 1) * kSamples, samples));
+        for (const vector<double>& chunk : packBlocks(rows)) {
+            encInputs[n].push_back(cc->Encrypt(keys.publicKey, cc->MakeCKKSPackedPlaintext(chunk)));
+        }
     }
 
     // The Chebyshev series is evaluated on [-1, 1]: the affine map from [a, b] is folded into the layer's
@@ -66,38 +86,52 @@ Forward forward(const CryptoContext<DCRTPoly>& cc, const KeyPair<DCRTPoly>& keys
     vector<double> scaledBias1 = bias1[0];
     for (double& b : scaledBias1) b = b * scale + offset;
 
-    Ciphertext<DCRTPoly> encHidden = matVec(cc, {encInputs}, scaledWeights1)[0];
-    cc->EvalAddInPlace(encHidden, encodeBlocks(cc, scaledBias1, encHidden->GetLevel()));
+    vector<Ciphertext<DCRTPoly>> encHidden = matVec(cc, encInputs, scaledWeights1);
+    Plaintext encodedBias1 = encodeBlocks(cc, scaledBias1, encHidden[0]->GetLevel());
 
     // OpenFHE evaluates c0/2 + sum c_k T_k, while generate_chebyshev_coefficients_* already halved c0
     vector<double> openfheCoefficients = chebyshev_relu_coefficients;
     openfheCoefficients[0] *= 2;
-    Ciphertext<DCRTPoly> encRelu = cc->EvalChebyshevSeries(encHidden, openfheCoefficients, -1.0, 1.0);
-    if (encRelu->GetNoiseScaleDeg() == 2) cc->RescaleInPlace(encRelu);
+    vector<Ciphertext<DCRTPoly>> encRelu(batches);
+#pragma omp parallel for
+    for (size_t n = 0; n < batches; ++n) {
+        cc->EvalAddInPlace(encHidden[n], encodedBias1);
+        encRelu[n] = cc->EvalChebyshevSeries(encHidden[n], openfheCoefficients, -1.0, 1.0);
+        if (encRelu[n]->GetNoiseScaleDeg() == 2) cc->RescaleInPlace(encRelu[n]);
+    }
 
-    vector<Ciphertext<DCRTPoly>> encLogits = matVecNarrow(cc, encRelu, weights2);
-    for (size_t o = 0; o < encLogits.size(); ++o) cc->EvalAddInPlace(encLogits[o], bias2[0][o]);
-
-    size_t samples = images.size(), neurons = weights1[0].size(), outputs = weights2[0].size();
-    Forward f = {decryptBlocks(cc, keys.secretKey, encHidden, samples, neurons),
-                 decryptBlocks(cc, keys.secretKey, encRelu, samples, neurons),
+    Forward f = {DoubleMatrix(samples, vector<double>(neurons)), DoubleMatrix(samples, vector<double>(neurons)),
                  DoubleMatrix(samples, vector<double>(outputs))};
-    for (auto& row : f.hidden) for (double& h : row) h = (h - offset) / scale;  // undo the folded map
-    for (size_t o = 0; o < outputs; ++o) {
-        DoubleMatrix column = decryptBlocks(cc, keys.secretKey, encLogits[o], samples, 1);
-        for (size_t s = 0; s < samples; ++s) f.logits[s][o] = column[s][0];
+    for (size_t n = 0; n < batches; ++n) {
+        vector<Ciphertext<DCRTPoly>> encLogits = matVecNarrow(cc, encRelu[n], weights2);
+        for (size_t o = 0; o < outputs; ++o) cc->EvalAddInPlace(encLogits[o], bias2[0][o]);
+
+        size_t first = n * kSamples, count = min((size_t)kSamples, samples - first);
+        DoubleMatrix hidden = decryptBlocks(cc, keys.secretKey, encHidden[n], count, neurons);
+        DoubleMatrix relu = decryptBlocks(cc, keys.secretKey, encRelu[n], count, neurons);
+        for (size_t s = 0; s < count; ++s) {
+            for (size_t j = 0; j < neurons; ++j) {
+                f.hidden[first + s][j] = (hidden[s][j] - offset) / scale;  // undo the folded map
+                f.relu[first + s][j] = relu[s][j];
+            }
+        }
+        for (size_t o = 0; o < outputs; ++o) {
+            DoubleMatrix column = decryptBlocks(cc, keys.secretKey, encLogits[o], count, 1);
+            for (size_t s = 0; s < count; ++s) f.logits[first + s][o] = column[s][0];
+        }
+    }
+
+    static bool checked = false;  // once per run: CKKS error on the first batch
+    if (!checked) {
+        checked = true;
+        DoubleMatrix expected = plaintextLogits(images, weights1, bias1, weights2, bias2, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
+        double maxError = 0.0;
+        for (size_t r = 0; r < expected.size(); ++r)
+            for (size_t c = 0; c < expected[r].size(); ++c)
+                maxError = max(maxError, fabs(expected[r][c] - f.logits[r][c]));
+        cout << "Max |encrypted - plaintext| logit on the first forward pass: " << maxError << endl;
     }
     return f;
-}
-
-// Self-check: the same forward pass in plaintext, to measure the CKKS + Chebyshev error on the logits.
-DoubleMatrix plaintextLogits(const DoubleMatrix& images,
-                                       const DoubleMatrix& weights1, const DoubleMatrix& bias1,
-                                       const DoubleMatrix& weights2, const DoubleMatrix& bias2,
-                                       const vector<double>& chebyshev_relu_coefficients, double chebyshev_a, double chebyshev_b) {
-    DoubleMatrix hidden = addBias(dotProductMatrix(images, weights1), bias1);
-    DoubleMatrix relu = apply_chebyshev_relu(hidden, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
-    return addBias(dotProductMatrix(relu, weights2), bias2);
 }
 
 int main(int argc, char** argv) {
@@ -138,6 +172,23 @@ int main(int argc, char** argv) {
     DoubleMatrix weights2 = generateRandomMatrix(neurons, num_outputs, 0.0, sqrt(2.0 / neurons));
     DoubleMatrix bias2 = generateZeroMatrix(1, num_outputs);
 
+    // Test pass: kPassBatches batches of kSamples images per forward call share one encoding of the weights
+    const size_t kPassBatches = 4;
+    double test_loss, test_accuracy;
+    auto evaluate = [&]() {
+        double loss = 0.0, correct = 0.0;
+        for (size_t i = 0; i < testImages.size(); i += kSamples * kPassBatches) {
+            size_t end = min(i + kSamples * kPassBatches, testImages.size());
+            DoubleMatrix inputs(testImages.begin() + i, testImages.begin() + end);
+            vector<int> labels(testLabels.begin() + i, testLabels.begin() + end);
+            Forward f = forward(cc, keys, inputs, weights1, bias1, weights2, bias2, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
+            DoubleMatrix softmax_outputs = apply_softmax_approx(f.logits);
+            for (double l : cross_entropy_loss_forward(softmax_outputs, labels)) loss += l;
+            correct += calculate_accuracy(softmax_outputs, labels) * labels.size();
+        }
+        return make_pair(loss / testImages.size(), correct / testImages.size());
+    };
+
     auto start_time = high_resolution_clock::now();
     int numberOfImages = trainImages.size();
     for (int epoch = 0; epoch < epochs; ++epoch) {
@@ -150,14 +201,6 @@ int main(int argc, char** argv) {
 
             // Forward pass on ciphertexts
             Forward f = forward(cc, keys, inputs, weights1, bias1, weights2, bias2, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
-            if (epoch == 0 && i == 0) {
-                DoubleMatrix expected = plaintextLogits(inputs, weights1, bias1, weights2, bias2, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
-                double maxError = 0.0;
-                for (size_t r = 0; r < expected.size(); ++r)
-                    for (size_t c = 0; c < expected[r].size(); ++c)
-                        maxError = max(maxError, fabs(expected[r][c] - f.logits[r][c]));
-                cout << "Max |encrypted - plaintext| logit on the first batch: " << maxError << endl;
-            }
             DoubleMatrix softmax_outputs = apply_softmax_approx(f.logits);
 
             epoch_loss += calculate_mean_loss(cross_entropy_loss_forward(softmax_outputs, batch_labels));
@@ -178,21 +221,15 @@ int main(int argc, char** argv) {
         epoch_loss /= batches;
         epoch_accuracy /= batches;
 
-        // Test the model, one batch of ciphertexts at a time
-        double test_loss = 0.0, test_accuracy = 0.0;
-        int test_batches = 0;
-        for (size_t i = 0; i < testImages.size(); i += batch_size, ++test_batches) {
-            DoubleMatrix inputs(testImages.begin() + i, testImages.begin() + min(i + batch_size, testImages.size()));
-            vector<int> labels(testLabels.begin() + i, testLabels.begin() + min(i + batch_size, testImages.size()));
-            Forward f = forward(cc, keys, inputs, weights1, bias1, weights2, bias2, chebyshev_relu_coefficients, chebyshev_a, chebyshev_b);
-            DoubleMatrix softmax_outputs = apply_softmax_approx(f.logits);
-            test_loss += calculate_mean_loss(cross_entropy_loss_forward(softmax_outputs, labels));
-            test_accuracy += calculate_accuracy(softmax_outputs, labels);
-        }
+        tie(test_loss, test_accuracy) = evaluate();
         cout << "Epoch " << epoch + 1 << " of " << epochs << " - Loss: " << epoch_loss << ", Accuracy: " << epoch_accuracy
-             << " - Test Loss: " << test_loss / test_batches << ", Test Accuracy: " << test_accuracy / test_batches << endl;
+             << " - Test Loss: " << test_loss << ", Test Accuracy: " << test_accuracy << endl;
     }
-    auto duration = duration_cast<seconds>(high_resolution_clock::now() - start_time).count();
-    cout << "Training Time: " << duration << " seconds" << endl;
+    if (epochs == 0) {  // inference only
+        tie(test_loss, test_accuracy) = evaluate();
+        cout << "Test Loss: " << test_loss << ", Test Accuracy: " << test_accuracy << endl;
+    }
+    auto duration = duration_cast<milliseconds>(high_resolution_clock::now() - start_time).count();
+    cout << "Training Time: " << duration / 1000.0 << " seconds" << endl;
     return 0;
 }
