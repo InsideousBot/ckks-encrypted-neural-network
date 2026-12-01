@@ -1,41 +1,110 @@
 #ifndef CKKS_OPS_H
 #define CKKS_OPS_H
 
-#include <cmath>
 #include <vector>
 #include "openfhe.h"
 
-// sum_i inputs[i] * weights[i] with plaintext weights, for a FIXEDMANUAL CKKS context. The result is not
-// rescaled (noise scale degree 2). cc->EvalMult(ct, double) allocates a new polynomial per tower for every
-// term, and with 784 x 512 terms per layer that serialised all threads on the allocator lock, so the
-// multiply-add is done in place on the accumulator here.
-inline lbcrypto::Ciphertext<lbcrypto::DCRTPoly> weightedSum(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& cc,
-                                                             const std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>>& inputs,
-                                                             const std::vector<double>& weights) {
-    using namespace lbcrypto;
-    const auto params = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc->GetCryptoParameters());
-    const double scale = params->GetScalingFactorReal(inputs[0]->GetLevel());
+// Block packing. One ciphertext holds a batch of kSamples samples for kBlocks features (or neurons):
+// slot = block * kSamples + sample. A layer is then one matrix-vector product per chunk of kBlocks input
+// features, done with the Halevi-Shoup diagonal method: output block j is sum_d rot(x, d)[j] * W[j+d][j],
+// so every diagonal costs one rotation and one plaintext multiply, and with baby-step giant-step
+// (d = g * kBaby + b) only kBaby + kGiant distinct rotations and rotation keys are needed.
 
-    Ciphertext<DCRTPoly> sum = cc->EvalMult(inputs[0], weights[0]);  // also sets the level and scale metadata
-    for (size_t i = 1; i < inputs.size(); ++i) {
-        const int64_t scaled = std::llround(weights[i] * scale);
-        for (size_t k = 0; k < sum->GetElements().size(); ++k) {
-            const DCRTPoly& x = inputs[i]->GetElements()[k];
-            DCRTPoly& y = sum->GetElements()[k];
-            for (size_t t = 0; t < y.GetNumOfElements(); ++t) {
-                const auto& xt = x.GetElementAtIndex(t);
-                auto& yt = y.GetAllElements()[t];
-                const NativeInteger q = yt.GetModulus();
-                const uint64_t qv = q.ConvertToInt();
-                const NativeInteger f(scaled >= 0 ? uint64_t(scaled) % qv : qv - uint64_t(-scaled) % qv);
-                const NativeInteger fPrecon = f.PrepModMulConst(q);
-                for (size_t n = 0; n < yt.GetLength(); ++n) {
-                    yt[n].ModAddFastEq(xt[n].ModMulFastConst(f, q, fPrecon), q);  // y += f * x, in place
+constexpr uint32_t kSamples = 32;
+constexpr uint32_t kSlots = 16384;  // ring dimension 32768 / 2
+constexpr uint32_t kBlocks = kSlots / kSamples;  // 512
+constexpr uint32_t kBaby = 16;
+constexpr uint32_t kGiant = kBlocks / kBaby;  // 32
+
+using DoubleMatrix = std::vector<std::vector<double>>;
+
+inline std::vector<int32_t> rotationIndices() {
+    std::vector<int32_t> indices;
+    for (uint32_t b = 1; b < kBaby; ++b) indices.push_back(b * kSamples);
+    for (uint32_t g = 1; g < kGiant; ++g) indices.push_back(g * kBaby * kSamples);
+    return indices;
+}
+
+// samples (<= kSamples) x features -> one slot vector per chunk of kBlocks features
+inline std::vector<std::vector<double>> packBlocks(const DoubleMatrix& rows) {
+    size_t features = rows[0].size();
+    std::vector<std::vector<double>> chunks((features + kBlocks - 1) / kBlocks, std::vector<double>(kSlots, 0.0));
+    for (size_t s = 0; s < rows.size(); ++s)
+        for (size_t f = 0; f < features; ++f)
+            chunks[f / kBlocks][(f % kBlocks) * kSamples + s] = rows[s][f];
+    return chunks;
+}
+
+// slot vector -> samples x columns (the first `columns` blocks)
+inline DoubleMatrix unpackBlocks(const std::vector<double>& slots, size_t samples, size_t columns) {
+    DoubleMatrix rows(samples, std::vector<double>(columns));
+    for (size_t s = 0; s < samples; ++s)
+        for (size_t j = 0; j < columns; ++j)
+            rows[s][j] = slots[j * kSamples + s];
+    return rows;
+}
+
+// One value per block, replicated over the samples of the block, encoded at `level` so it can be
+// multiplied with or added to a ciphertext at that level.
+inline lbcrypto::Plaintext encodeBlocks(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& cc,
+                                        const std::vector<double>& perBlock, uint32_t level) {
+    std::vector<double> slots(kSlots, 0.0);
+    for (size_t j = 0; j < perBlock.size() && j < kBlocks; ++j)
+        for (uint32_t s = 0; s < kSamples; ++s)
+            slots[j * kSamples + s] = perBlock[j];
+    return cc->MakeCKKSPackedPlaintext(slots, 1, level);
+}
+
+// y = x * W for each packed batch in x (x[batch][chunk]) and a plaintext W (features x outputs,
+// outputs <= kBlocks). Output block j holds output j. Consumes one level; the results are rescaled.
+inline std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>> matVec(
+        const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& cc,
+        const std::vector<std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>>>& x, const DoubleMatrix& W) {
+    using namespace lbcrypto;
+    const size_t batches = x.size(), chunks = x[0].size(), outputs = W[0].size();
+    const uint32_t level = x[0][0]->GetLevel();
+
+    // baby steps: rot(x, b) for every batch and chunk
+    std::vector<Ciphertext<DCRTPoly>> baby(batches * chunks * kBaby);
+#pragma omp parallel for
+    for (size_t i = 0; i < baby.size(); ++i) {
+        size_t b = i % kBaby, c = (i / kBaby) % chunks, n = i / (kBaby * chunks);
+        baby[i] = b == 0 ? x[n][c] : cc->EvalRotate(x[n][c], b * kSamples);
+    }
+
+    // giant steps: for each g, inner_g = sum_{c,b} rot(x_c, b) * D, then rotate inner_g by g * kBaby blocks
+    std::vector<Ciphertext<DCRTPoly>> giant(batches * kGiant);
+#pragma omp parallel for
+    for (uint32_t g = 0; g < kGiant; ++g) {
+        std::vector<Ciphertext<DCRTPoly>> inner(batches);
+        for (size_t c = 0; c < chunks; ++c) {
+            for (uint32_t b = 0; b < kBaby; ++b) {
+                // D[j] = W[c * kBlocks + (j + b) mod kBlocks][(j - g * kBaby) mod kBlocks]
+                std::vector<double> diagonal(kBlocks, 0.0);
+                for (uint32_t j = 0; j < kBlocks; ++j) {
+                    size_t row = c * kBlocks + (j + b) % kBlocks, col = (j + kBlocks - g * kBaby) % kBlocks;
+                    if (row < W.size() && col < outputs) diagonal[j] = W[row][col];
+                }
+                Plaintext pt = encodeBlocks(cc, diagonal, level);
+                for (size_t n = 0; n < batches; ++n) {
+                    Ciphertext<DCRTPoly> product = cc->EvalMult(baby[(n * chunks + c) * kBaby + b], pt);
+                    if (inner[n]) cc->EvalAddMutableInPlace(inner[n], product);
+                    else inner[n] = product;
                 }
             }
         }
+        for (size_t n = 0; n < batches; ++n) {
+            cc->RescaleInPlace(inner[n]);
+            giant[n * kGiant + g] = g == 0 ? inner[n] : cc->EvalRotate(inner[n], g * kBaby * kSamples);
+        }
     }
-    return sum;
+
+    std::vector<Ciphertext<DCRTPoly>> y(batches);
+    for (size_t n = 0; n < batches; ++n) {
+        y[n] = giant[n * kGiant];
+        for (uint32_t g = 1; g < kGiant; ++g) cc->EvalAddMutableInPlace(y[n], giant[n * kGiant + g]);
+    }
+    return y;
 }
 
 #endif // CKKS_OPS_H

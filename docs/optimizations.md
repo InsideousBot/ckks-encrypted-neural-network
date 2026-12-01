@@ -1,0 +1,98 @@
+# Optimization log
+
+Every step, what it changed, why, and what it measured. Machine for all numbers:
+Apple M4 Pro, 14 CPU cores, 24 GB, macOS 26, OpenFHE v1.2.0 built with
+`WITH_OPENMP=ON`, clang 17 (Apple), `-O3`. CKKS: ring dimension 32768,
+scaling modulus 50 bits, FIXEDMANUAL scaling from step 2 on.
+
+Workloads:
+
+- `timeRecord`: one 512 × 512 by 512 × 512 matrix product, the first matrix
+  encrypted, the second in the clear. Timer covers the product only.
+- `net`: `neural_network_encrypted --samples 32 --epochs 1`, i.e. one training
+  batch (encrypted forward pass, decrypt, plaintext backward pass, update) and
+  one test batch of 32 images through the encrypted forward pass. Timer covers
+  training and test, not key generation or data loading.
+
+Times are medians of three runs, in seconds, from `bench.sh`. "1 thr" is
+`OMP_NUM_THREADS=1`, "14 thr" all cores. Caveat on every number so far: the
+machine had 25 to 35 GB of swap in use from unrelated processes during the
+runs (a Docker VM and a Node dev server), so single runs varied by up to 1.6×.
+
+| Step | timeRecord 1 thr | timeRecord 14 thr | net 1 thr | net 14 thr |
+|---|---|---|---|---|
+| 0 Original code | does not run | | does not run | |
+| 1 Feature-major packing, OpenFHE per-term ops | not finished | | > 2 h for one layer | |
+| 2 In-place multiply-add, FIXEDMANUAL | | | | 387 (one run) |
+| 3 Fused multiply-accumulate | 1059 | 190 | | |
+
+## Step 0: the code as recovered
+
+Per-sample packing: one ciphertext per image (784 slots used of 16384). A
+neuron was `EvalInnerProduct(image, weightRow)`, i.e. a ciphertext multiply
+plus a rotate-and-sum, once per sample and per neuron: 32 × 512 inner products
+per batch, each 10 rotations. The sources also did not compile (calls to
+functions that existed in no file, mismatched ciphertext/plaintext types).
+`timeRecord` generated one rotation key per slot (1023 keys at ring
+dimension 32768, roughly 17 MB each) and rotated 512 × 512 × 1023 times.
+No measurement possible.
+
+## Step 1: feature-major packing
+
+One ciphertext per input feature, one slot per sample (32 of 16384 slots
+used). A layer is a weighted sum of ciphertexts with plaintext scalar
+weights: no rotations, no rotation keys. Written with the OpenFHE API,
+`EvalMult(ct, double)` then `EvalAddInPlace`. Both calls allocate a fresh
+4 MB ciphertext per term (`EvalAddInPlace` clones its second argument for
+every CKKS scaling technique except NORESCALE), so a layer is 401k large
+allocations, which serialised all 14 threads on the allocator lock at about
+3 cores of CPU. One hidden layer had not finished after two hours.
+
+## Step 2: in-place multiply-add, FIXEDMANUAL scaling
+
+Reuse one scratch ciphertext per neuron: copy-assign the input into it,
+`EvalMultInPlace`, `EvalAddMutableInPlace`. With the default scaling
+technique (FLEXIBLEAUTOEXT) a fresh ciphertext carries an extra modulus and
+`EvalMultInPlace` rescales it first, which is an allocation and 8 NTTs per
+term; FIXEDMANUAL removes that, with one explicit rescale per neuron. One
+run of `net` on 14 threads: 387 s. Still allocation-bound:
+`EvalMultCoreInPlace` builds a new polynomial per tower (`Times`, not an
+in-place multiply).
+
+Also fixed here: the Chebyshev coefficient convention. The generator halves
+c0 for the plaintext evaluator and OpenFHE halves it again, which shifted
+every encrypted ReLU by about 9.5. The program now prints the largest
+encrypted-minus-plaintext logit on the first batch (1e-7 after the fix).
+
+## Step 3: fused multiply-accumulate
+
+`weightedSum` in `src/ckks_ops.h` walks the RNS towers and does
+`y[n] += f * x[n]` with `ModMulFastConst` / `ModAddFastEq`: no allocation,
+one read of the input and one read-modify-write of the accumulator per term
+instead of a copy, a multiply pass and an add pass. Memory-bandwidth bound.
+Commit bc8200f.
+
+## Step 4: block packing and the diagonal method
+
+Steps 1 to 3 use 32 of the 16384 slots of every ciphertext, so a layer is
+784 × 512 ciphertext operations whatever the batch. Step 4 packs the whole
+batch into one ciphertext per 512 features: slot = feature × 32 + sample.
+A layer is then a matrix-vector product per chunk, done with the
+Halevi-Shoup diagonal method: output block j is Σ_d rot(x, d)[j] · W[j+d][j],
+one rotation and one plaintext multiply per diagonal, and with baby-step
+giant-step (d = 16 g + b) only 15 + 31 distinct rotations, so 46 rotation
+keys (about 0.8 GB) instead of one per diagonal. Per training batch the
+hidden layer is 61 rotations, 1024 plaintext multiplies and 1024 plaintext
+encodings (the weights change every step, so the diagonals are re-encoded;
+for inference they would be encoded once). The hidden layer comes out
+already packed, so ReLU is one `EvalChebyshevSeries` instead of 512, and the
+output layer is the same kernel with a 512 × 10 matrix (only 10 of 512
+output blocks non-zero; a rotate-and-sum would be cheaper here and is left
+for a later step). Depth is unchanged (1 + 5 + 1). Memory per batch drops
+from about 3 GB of input ciphertexts to tens of MB, which also takes the
+swap pressure out of the measurement.
+
+Trade-off: the single Chebyshev evaluation is now one serial ciphertext
+operation (OpenFHE's own OpenMP over towers is all the parallelism it gets),
+so it bounds the 14-thread speedup; the rotations and plaintext multiplies
+parallelise over the 32 giant steps.
