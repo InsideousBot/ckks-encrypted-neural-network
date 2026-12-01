@@ -64,12 +64,16 @@ inline std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>> matVec(
     const size_t batches = x.size(), chunks = x[0].size(), outputs = W[0].size();
     const uint32_t level = x[0][0]->GetLevel();
 
-    // baby steps: rot(x, b) for every batch and chunk
+    // baby steps: rot(x, b) for every batch and chunk, hoisted: the key-switching digit decomposition of x
+    // is computed once and shared by its kBaby - 1 rotations
     std::vector<Ciphertext<DCRTPoly>> baby(batches * chunks * kBaby);
 #pragma omp parallel for
-    for (size_t i = 0; i < baby.size(); ++i) {
-        size_t b = i % kBaby, c = (i / kBaby) % chunks, n = i / (kBaby * chunks);
-        baby[i] = b == 0 ? x[n][c] : cc->EvalRotate(x[n][c], b * kSamples);
+    for (size_t i = 0; i < batches * chunks; ++i) {
+        const Ciphertext<DCRTPoly>& ct = x[i / chunks][i % chunks];
+        auto digits = cc->EvalFastRotationPrecompute(ct);
+        baby[i * kBaby] = ct;
+        for (uint32_t b = 1; b < kBaby; ++b)
+            baby[i * kBaby + b] = cc->EvalFastRotation(ct, b * kSamples, cc->GetCyclotomicOrder(), digits);
     }
 
     // giant steps: for each g, inner_g = sum_{c,b} rot(x_c, b) * D, then rotate inner_g by g * kBaby blocks
@@ -103,6 +107,29 @@ inline std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>> matVec(
     for (size_t n = 0; n < batches; ++n) {
         y[n] = giant[n * kGiant];
         for (uint32_t g = 1; g < kGiant; ++g) cc->EvalAddMutableInPlace(y[n], giant[n * kGiant + g]);
+    }
+    return y;
+}
+
+// y[o] = sum_j x[block j] * W[j][o] for each output o (W is kBlocks x outputs): one plaintext multiply
+// and a rotate-and-sum over the blocks per output, after which every block of y[o] holds output o. For
+// few outputs this beats matVec, whose cost is kBlocks encodings and multiplies whatever the width.
+// Consumes one level; the results are rescaled.
+inline std::vector<lbcrypto::Ciphertext<lbcrypto::DCRTPoly>> matVecNarrow(
+        const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& cc, const lbcrypto::Ciphertext<lbcrypto::DCRTPoly>& x,
+        const DoubleMatrix& W) {
+    using namespace lbcrypto;
+    std::vector<Ciphertext<DCRTPoly>> y(W[0].size());
+#pragma omp parallel for
+    for (size_t o = 0; o < y.size(); ++o) {
+        std::vector<double> column(W.size());
+        for (size_t j = 0; j < W.size(); ++j) column[j] = W[j][o];
+        y[o] = cc->EvalMult(x, encodeBlocks(cc, column, x->GetLevel()));
+        cc->RescaleInPlace(y[o]);
+        for (uint32_t k = kSamples; k < kSlots; k *= 2) {  // rotation keys: 32 * 2^i are all baby or giant steps
+            Ciphertext<DCRTPoly> rotated = cc->EvalRotate(y[o], k);
+            cc->EvalAddMutableInPlace(y[o], rotated);
+        }
     }
     return y;
 }

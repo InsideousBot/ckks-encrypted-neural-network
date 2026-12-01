@@ -96,3 +96,28 @@ Trade-off: the single Chebyshev evaluation is now one serial ciphertext
 operation (OpenFHE's own OpenMP over towers is all the parallelism it gets),
 so it bounds the 14-thread speedup; the rotations and plaintext multiplies
 parallelise over the 32 giant steps.
+
+Profile of a single-threaded `net` run at step 4 (26 s; `sample`, main
+thread, inclusive): plaintext encoding of the weight diagonals 45%,
+rotations 34%, plaintext multiplies 12%, Chebyshev ReLU 2.5%, decryption and
+encryption about 1%. The encoding share is 1536 `MakeCKKSPackedPlaintext`
+calls per forward pass (1024 for the hidden layer, 512 for the output layer),
+each a 16384-point inverse FFT, rounding, and one NTT per tower.
+
+## Step 5: one tower fewer, a narrow output layer, hoisted baby steps
+
+Three changes to the same kernel, measured together:
+
+- The Chebyshev series is evaluated on [-1, 1]. OpenFHE spends a level on
+  the affine map from [a, b]; folding that map into the hidden layer's weights
+  and bias (and undoing it after decryption) drops the multiplicative depth
+  from 7 to 6, so every ciphertext, plaintext, rotation key and NTT is one
+  tower (12%) smaller.
+- The output layer has 10 outputs, so the diagonal method encoded 512
+  plaintexts of which each had 10 live blocks. `matVecNarrow` does one
+  plaintext multiply per output and a rotate-and-sum over the 512 blocks
+  (9 rotations, all with keys the baby and giant steps already need): 10
+  encodings instead of 512.
+- Baby-step rotations are hoisted (`EvalFastRotationPrecompute` once per
+  input ciphertext, `EvalFastRotation` per step), so the key-switching digit
+  decomposition is shared by the 15 rotations of a chunk.

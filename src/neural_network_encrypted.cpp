@@ -18,7 +18,7 @@ using namespace lbcrypto;
 // evaluation activates all 512 neurons; the output layer is one ciphertext with logit o in block o.
 
 CryptoContext<DCRTPoly> setupCryptoContext() {
-    uint32_t multDepth = 7;  // matrix-vector (1) + degree-10 Chebyshev ReLU (5) + matrix-vector (1)
+    uint32_t multDepth = 6;  // matrix-vector (1) + degree-10 Chebyshev ReLU on [-1, 1] (4) + matrix-vector (1)
     uint32_t scaleModSize = 50;
     CCParams<CryptoContextCKKSRNS> parameters;
     parameters.SetMultiplicativeDepth(multDepth);
@@ -58,22 +58,36 @@ Forward forward(const CryptoContext<DCRTPoly>& cc, const KeyPair<DCRTPoly>& keys
         encInputs.push_back(cc->Encrypt(keys.publicKey, cc->MakeCKKSPackedPlaintext(chunk)));
     }
 
-    Ciphertext<DCRTPoly> encHidden = matVec(cc, {encInputs}, weights1)[0];
-    cc->EvalAddInPlace(encHidden, encodeBlocks(cc, bias1[0], encHidden->GetLevel()));
+    // The Chebyshev series is evaluated on [-1, 1]: the affine map from [a, b] is folded into the layer's
+    // weights and bias, which saves the level OpenFHE would spend on it (and so one tower everywhere).
+    const double scale = 2.0 / (chebyshev_b - chebyshev_a), offset = -(chebyshev_a + chebyshev_b) / (chebyshev_b - chebyshev_a);
+    DoubleMatrix scaledWeights1 = weights1;
+    for (auto& row : scaledWeights1) for (double& w : row) w *= scale;
+    vector<double> scaledBias1 = bias1[0];
+    for (double& b : scaledBias1) b = b * scale + offset;
+
+    Ciphertext<DCRTPoly> encHidden = matVec(cc, {encInputs}, scaledWeights1)[0];
+    cc->EvalAddInPlace(encHidden, encodeBlocks(cc, scaledBias1, encHidden->GetLevel()));
 
     // OpenFHE evaluates c0/2 + sum c_k T_k, while generate_chebyshev_coefficients_* already halved c0
     vector<double> openfheCoefficients = chebyshev_relu_coefficients;
     openfheCoefficients[0] *= 2;
-    Ciphertext<DCRTPoly> encRelu = cc->EvalChebyshevSeries(encHidden, openfheCoefficients, chebyshev_a, chebyshev_b);
+    Ciphertext<DCRTPoly> encRelu = cc->EvalChebyshevSeries(encHidden, openfheCoefficients, -1.0, 1.0);
     if (encRelu->GetNoiseScaleDeg() == 2) cc->RescaleInPlace(encRelu);
 
-    Ciphertext<DCRTPoly> encLogits = matVec(cc, {{encRelu}}, weights2)[0];
-    cc->EvalAddInPlace(encLogits, encodeBlocks(cc, bias2[0], encLogits->GetLevel()));
+    vector<Ciphertext<DCRTPoly>> encLogits = matVecNarrow(cc, encRelu, weights2);
+    for (size_t o = 0; o < encLogits.size(); ++o) cc->EvalAddInPlace(encLogits[o], bias2[0][o]);
 
-    size_t samples = images.size();
-    return {decryptBlocks(cc, keys.secretKey, encHidden, samples, weights1[0].size()),
-            decryptBlocks(cc, keys.secretKey, encRelu, samples, weights1[0].size()),
-            decryptBlocks(cc, keys.secretKey, encLogits, samples, weights2[0].size())};
+    size_t samples = images.size(), neurons = weights1[0].size(), outputs = weights2[0].size();
+    Forward f = {decryptBlocks(cc, keys.secretKey, encHidden, samples, neurons),
+                 decryptBlocks(cc, keys.secretKey, encRelu, samples, neurons),
+                 DoubleMatrix(samples, vector<double>(outputs))};
+    for (auto& row : f.hidden) for (double& h : row) h = (h - offset) / scale;  // undo the folded map
+    for (size_t o = 0; o < outputs; ++o) {
+        DoubleMatrix column = decryptBlocks(cc, keys.secretKey, encLogits[o], samples, 1);
+        for (size_t s = 0; s < samples; ++s) f.logits[s][o] = column[s][0];
+    }
+    return f;
 }
 
 // Self-check: the same forward pass in plaintext, to measure the CKKS + Chebyshev error on the logits.
