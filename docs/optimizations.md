@@ -135,3 +135,19 @@ parallel (OpenMP over batches), which removes the serial ReLU of steps 4
 and 5 from the critical path. Memory grows with the pass size (baby-step
 ciphertexts for every batch), so 4 is a compromise for this machine.
 `--epochs 0` runs the test pass only, for an inference measurement.
+
+## Step 7 (rejected): fused plaintext multiply-add
+
+Tried: replace `EvalMult(rotated, plaintext)` plus `EvalAddMutableInPlace`
+in the inner loop of `matVec` (1024 allocations of 3 MB and two passes per
+layer) with a hand-written `acc[n] += x[n] * p[n]` over the RNS towers using
+`ModMulFast` / `ModAddFastEq`, the same Barrett arithmetic OpenFHE's vector
+operators use. Measured single-threaded, same machine, back to back:
+training workload 14.1 s with step 6 against 23.4 s with the fused loop,
+`timeRecord` 27 s against 57 s. OpenFHE's `NativeVectorT` loops run over
+contiguous arrays with the modulus and its Barrett constant hoisted and get
+vectorised; the element-wise version goes through `PolyImpl::operator[]`
+and a per-call `GetMSB`, and loses more than the allocation saved. The same
+idea paid off in step 3 because there the alternative was a per-term
+allocation of a whole ciphertext plus three passes; here the allocation
+is per 16 terms. Reverted; kept here so it is not tried again.
