@@ -15,16 +15,32 @@ Workloads:
   training and test, not key generation or data loading.
 
 Times are medians of three runs, in seconds, from `bench.sh`. "1 thr" is
-`OMP_NUM_THREADS=1`, "14 thr" all cores. Caveat on every number so far: the
-machine had 25 to 35 GB of swap in use from unrelated processes during the
-runs (a Docker VM and a Node dev server), so single runs varied by up to 1.6×.
+`OMP_NUM_THREADS=1`, "14 thr" all cores. `inf` is
+`neural_network_encrypted --samples 256 --epochs 0` (256 test images through
+the encrypted forward pass), which exists from step 6 on. All rows were
+measured on 2026-12-01/02 from snapshots of the binaries of each step, back to
+back, with about 10 GB of swap in use from unrelated processes. Steps 1 and 2
+were measured a day earlier under 25 to 35 GB of swap and are one run each.
+The step 3 single-thread training run 3 took 11066 s against 4187 and 4232
+for runs 1 and 2 (the machine was busy); the median hides it.
 
-| Step | timeRecord 1 thr | timeRecord 14 thr | net 1 thr | net 14 thr |
-|---|---|---|---|---|
-| 0 Original code | does not run | | does not run | |
-| 1 Feature-major packing, OpenFHE per-term ops | not finished | | > 2 h for one layer | |
-| 2 In-place multiply-add, FIXEDMANUAL | | | | 387 (one run) |
-| 3 Fused multiply-accumulate | 1059 | 190 | | |
+| Step | timeRecord 1 thr | timeRecord 14 thr | net 1 thr | net 14 thr | inf 1 thr | inf 14 thr |
+|---|---|---|---|---|---|---|
+| 0 Original code | does not run | | does not run | | | |
+| 1 Feature-major packing, OpenFHE per-term ops | not finished | | > 2 h for one layer | | | |
+| 2 In-place multiply-add, FIXEDMANUAL | | | | 387 (one run) | | |
+| 3 Fused multiply-accumulate | 915.7 | 120.3 | 4232 | 700 | | |
+| 4 Block packing, diagonal method | 29.1 | 6.5 | 18 | 4 | | |
+| 5 Depth 6, narrow output layer, hoisting | 26.7 | 6.6 | 14 | 3 | | |
+| 6 Shared encodings in inference | 27.1 | 7.5 | 14.2 | 4.3 | 34.8 | 10.0 |
+| 7 OpenFHE threads kept for single batches | 26.6 | 7.9 | 14.5 | 4.0 | 35.1 | 9.5 |
+
+Thread scaling, 1 thr over 14 thr: 7.6× (timeRecord) and 6.0× (net) at
+step 3, 3.4× and 3.6× at step 7. Step 3 did arithmetic over 4 MB
+ciphertexts per weight and scaled with cores; the diagonal method does far
+less work per byte moved and is bound by memory bandwidth. Steps 4 to 7 are
+within a few percent of each other on `timeRecord`, which has no activation
+and a fixed number of encodings, so steps 5 to 7 are network-only changes.
 
 ## Step 0: the code as recovered
 
@@ -161,4 +177,7 @@ batch that is a one-iteration parallel region, and OpenMP disables nested
 parallelism inside it, so OpenFHE's own threading of the Chebyshev
 evaluation (the one serial ciphertext operation of the pass) was switched
 off. `if (batches > 1)` on the pragma restores it for training while keeping
-the parallel batches for inference passes.
+the parallel batches for inference passes. Measured: training 4.3 s to 4.0 s
+on 14 threads (step 5 had 3 s, but with a `--epochs 1` timer that only
+resolved whole seconds), inference 10.0 s to 9.5 s; single-thread times
+unchanged within noise. Commit 2b1f95e.

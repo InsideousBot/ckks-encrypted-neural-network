@@ -144,10 +144,19 @@ excluded. Three workloads:
 
 | Version | timeRecord, 1 thread | timeRecord, 14 threads | training, 1 thread | training, 14 threads | inference (256), 1 thread | inference (256), 14 threads |
 |---|---|---|---|---|---|---|
-| Step 3, feature-major packing | TBD | TBD | TBD | TBD | n/a | n/a |
-| Step 4, block packing + diagonal method | TBD | TBD | TBD | TBD | n/a | n/a |
-| Step 5, depth 6, narrow output layer, hoisting | TBD | TBD | TBD | TBD | n/a | n/a |
-| Step 6, shared encodings in inference (current) | TBD | TBD | TBD | TBD | TBD | TBD |
+| Step 3, feature-major packing, fused multiply-accumulate | 915.7 | 120.3 | 4232 | 700 | n/a | n/a |
+| Step 4, block packing + diagonal method | 29.1 | 6.5 | 18 | 4 | n/a | n/a |
+| Step 5, depth 6, narrow output layer, hoisting | 26.7 | 6.6 | 14 | 3 | n/a | n/a |
+| Step 6, shared encodings in inference | 27.1 | 7.5 | 14.2 | 4.3 | 34.8 | 10.0 |
+| Step 7, OpenFHE threads kept for single batches (current) | 26.6 | 7.9 | 14.5 | 4.0 | 35.1 | 9.5 |
+
+From step 3 to the current code, single-threaded: 34× on the matrix product
+and about 290× on the training workload. Inference runs at about 27 images/s
+on 14 threads (7.3 images/s on one). The 14-thread speedup over one thread
+is 3.4× to 3.7× for the current code (it was 6× to 7.6× at step 3): the
+kernel is now bound by memory bandwidth, not arithmetic. The training timer
+printed whole seconds through step 5; the inference workload exists from
+step 6.
 
 The code as recovered (step 0) does not compile, and its design (one
 rotation-and-sum per neuron and per sample, one rotation key per slot) does
