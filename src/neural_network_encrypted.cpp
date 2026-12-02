@@ -70,7 +70,7 @@ Forward forward(const CryptoContext<DCRTPoly>& cc, const KeyPair<DCRTPoly>& keys
     size_t batches = (samples + kSamples - 1) / kSamples;
 
     vector<vector<Ciphertext<DCRTPoly>>> encInputs(batches);
-#pragma omp parallel for
+#pragma omp parallel for if (batches > 1)
     for (size_t n = 0; n < batches; ++n) {
         DoubleMatrix rows(images.begin() + n * kSamples, images.begin() + min((n + 1) * kSamples, samples));
         for (const vector<double>& chunk : packBlocks(rows)) {
@@ -93,7 +93,7 @@ Forward forward(const CryptoContext<DCRTPoly>& cc, const KeyPair<DCRTPoly>& keys
     vector<double> openfheCoefficients = chebyshev_relu_coefficients;
     openfheCoefficients[0] *= 2;
     vector<Ciphertext<DCRTPoly>> encRelu(batches);
-#pragma omp parallel for
+#pragma omp parallel for if (batches > 1)  // a one-iteration region would still disable OpenFHE's own threading inside
     for (size_t n = 0; n < batches; ++n) {
         cc->EvalAddInPlace(encHidden[n], encodedBias1);
         encRelu[n] = cc->EvalChebyshevSeries(encHidden[n], openfheCoefficients, -1.0, 1.0);

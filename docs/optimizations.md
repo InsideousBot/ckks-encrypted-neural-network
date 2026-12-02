@@ -151,3 +151,14 @@ and a per-call `GetMSB`, and loses more than the allocation saved. The same
 idea paid off in step 3 because there the alternative was a per-term
 allocation of a whole ciphertext plus three passes; here the allocation
 is per 16 terms. Reverted; kept here so it is not tried again.
+
+## Step 7: keep OpenFHE's threads for a single batch
+
+Found by the measurement: on 14 threads the training workload took 3 s at
+step 5 and 4.3 s at step 6. Step 6 wrapped the per-batch bias add and
+Chebyshev evaluation in `#pragma omp parallel for` over batches; with one
+batch that is a one-iteration parallel region, and OpenMP disables nested
+parallelism inside it, so OpenFHE's own threading of the Chebyshev
+evaluation (the one serial ciphertext operation of the pass) was switched
+off. `if (batches > 1)` on the pragma restores it for training while keeping
+the parallel batches for inference passes.
